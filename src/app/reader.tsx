@@ -1,0 +1,824 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Haptics from 'expo-haptics';
+import { useKeepAwake } from 'expo-keep-awake';
+import { router, useLocalSearchParams } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import {
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
+import Pdf, { type PdfRef } from 'react-native-pdf';
+import Animated, {
+  ReduceMotion,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { AppText } from '@/components/app-text';
+import { IconButton } from '@/components/icon-button';
+import { PressableScale } from '@/components/pressable-scale';
+import { Duration, Ease } from '@/constants/motion';
+import { FontFamily, Radius, ReaderColors, Spacing } from '@/constants/theme';
+import { useTheme } from '@/hooks/use-theme';
+import { bookFileExists, fileForBook } from '@/lib/library-files';
+import { useLibrary } from '@/lib/library-store';
+import type { Book } from '@/types/library';
+
+const READER_BACKGROUND = ReaderColors.background;
+const DIM_STORAGE_KEY = 'readthepdf.reader.dim';
+const DIM_LEVELS = [0, 0.35, 0.6] as const;
+
+type IoniconName = ComponentProps<typeof Ionicons>['name'];
+
+function goBackToLibrary() {
+  if (router.canGoBack()) {
+    router.back();
+  } else {
+    router.replace('/');
+  }
+}
+
+function ReaderMessage({
+  icon,
+  title,
+  message,
+  primaryAction,
+  secondaryAction,
+}: {
+  icon: IoniconName;
+  title: string;
+  message: string;
+  primaryAction?: { label: string; onPress: () => void };
+  secondaryAction?: { label: string; onPress: () => void };
+}) {
+  const theme = useTheme();
+
+  return (
+    <View style={[styles.messageScreen, { backgroundColor: READER_BACKGROUND }]}>
+      <View style={[styles.messageCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Ionicons name={icon} size={26} color={theme.accent} />
+        <AppText variant="title" style={styles.messageTitle}>
+          {title}
+        </AppText>
+        <AppText variant="body" themeColor="textSecondary" style={styles.messageBody}>
+          {message}
+        </AppText>
+        <View style={styles.messageActions}>
+          {primaryAction && (
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel={primaryAction.label}
+              onPress={primaryAction.onPress}
+              scaleTo={0.98}
+              style={[styles.primaryAction, { backgroundColor: theme.accent }]}>
+              <AppText variant="bodyStrong" themeColor="onAccent">
+                {primaryAction.label}
+              </AppText>
+            </PressableScale>
+          )}
+          {secondaryAction && (
+            <Pressable
+              accessibilityRole="button"
+              onPress={secondaryAction.onPress}
+              hitSlop={8}>
+              <AppText variant="bodyStrong" themeColor="textSecondary">
+                {secondaryAction.label}
+              </AppText>
+            </Pressable>
+          )}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+export default function ReaderRoute() {
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  const { books, ready } = useLibrary();
+  const bookId = typeof id === 'string' ? id : undefined;
+  const book = bookId ? books.find((item) => item.id === bookId) : undefined;
+
+  let content: React.ReactNode;
+
+  if (!ready) {
+    content = (
+      <View style={[styles.messageScreen, { backgroundColor: READER_BACKGROUND }]}>
+        <ActivityIndicator color={ReaderColors.accent} />
+      </View>
+    );
+  } else if (book) {
+    content = <PdfReader key={book.id} book={book} />;
+  } else {
+    content = (
+      <ReaderMessage
+        icon="document-outline"
+        title="Documento no disponible"
+        message="Este documento ya no forma parte de tu biblioteca."
+        primaryAction={{ label: 'Volver a la biblioteca', onPress: goBackToLibrary }}
+      />
+    );
+  }
+
+  return (
+    <View style={styles.root}>
+      <StatusBar hidden />
+      {content}
+    </View>
+  );
+}
+
+function PdfReader({ book }: { book: Book }) {
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const { updateProgress, markOpened, removeBook } = useLibrary();
+
+  useKeepAwake();
+
+  const [initialPage] = useState(() => Math.max(1, book.lastPage));
+  const [currentPage, setCurrentPage] = useState(initialPage);
+  const [pageCount, setPageCount] = useState(book.pageCount ?? 0);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [dim, setDim] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [fileAvailable] = useState(() => bookFileExists(book));
+  const [goToOpen, setGoToOpen] = useState(false);
+  const [goToText, setGoToText] = useState(String(initialPage));
+  const [goToError, setGoToError] = useState<string | null>(null);
+
+  const pdfRef = useRef<PdfRef>(null);
+  const fileName = book.fileName;
+  const source = useMemo(() => ({ uri: fileForBook({ fileName }).uri, cache: false }), [fileName]);
+
+  const chromeOpacity = useSharedValue(1);
+  const dimOpacity = useSharedValue(0);
+
+  const chromeStyle = useAnimatedStyle(() => ({
+    opacity: chromeOpacity.get(),
+  }));
+
+  const dimStyle = useAnimatedStyle(() => ({
+    opacity: dimOpacity.get(),
+  }));
+
+  useEffect(() => {
+    markOpened(book.id);
+  }, [book.id, markOpened]);
+
+  useEffect(() => {
+    let active = true;
+
+    AsyncStorage.getItem(DIM_STORAGE_KEY)
+      .then((stored) => {
+        const parsed = stored ? Number(stored) : 0;
+
+        if (active && Number.isFinite(parsed)) {
+          setDim(Math.min(0.6, Math.max(0, parsed)));
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    chromeOpacity.set(
+      withTiming(chromeVisible ? 1 : 0, {
+        duration: Duration.fade,
+        easing: Ease.out,
+        reduceMotion: ReduceMotion.System,
+      })
+    );
+  }, [chromeOpacity, chromeVisible]);
+
+  useEffect(() => {
+    dimOpacity.set(
+      withTiming(dim, {
+        duration: Duration.fade,
+        easing: Ease.out,
+        reduceMotion: ReduceMotion.System,
+      })
+    );
+  }, [dim, dimOpacity]);
+
+  const cycleDim = () => {
+    const currentIndex = DIM_LEVELS.findIndex((level) => Math.abs(level - dim) < 0.01);
+    const next = DIM_LEVELS[(currentIndex + 1) % DIM_LEVELS.length];
+
+    setDim(next);
+    AsyncStorage.setItem(DIM_STORAGE_KEY, String(next)).catch(() => undefined);
+    void Haptics.selectionAsync();
+  };
+
+  const openGoTo = () => {
+    setGoToText(String(currentPage));
+    setGoToError(null);
+    setGoToOpen(true);
+  };
+
+  const submitGoTo = () => {
+    const target = Number.parseInt(goToText, 10);
+
+    if (!Number.isFinite(target) || target < 1) {
+      setGoToError('Escribe un número de página válido.');
+      return;
+    }
+
+    const max = pageCount || book.pageCount || 0;
+
+    if (max > 0 && target > max) {
+      setGoToError(`Este documento tiene ${max} páginas.`);
+      return;
+    }
+
+    pdfRef.current?.setPage(target);
+    setCurrentPage(target);
+    setGoToOpen(false);
+    setChromeVisible(true);
+    updateProgress(book.id, target, max || undefined);
+    void Haptics.selectionAsync();
+  };
+
+  const handleLoadComplete = (total: number) => {
+    setPageCount(total);
+    updateProgress(book.id, Math.min(currentPage, total), total);
+  };
+
+  const handlePageChanged = (page: number, total: number) => {
+    setCurrentPage(page);
+    setPageCount(total);
+    updateProgress(book.id, page, total);
+  };
+
+  const handleRetry = () => {
+    setLoadError(null);
+    setReloadKey((key) => key + 1);
+  };
+
+  const handleRemoveMissing = () => {
+    removeBook(book.id);
+    goBackToLibrary();
+  };
+
+  if (!fileAvailable) {
+    return (
+      <ReaderMessage
+        icon="cloud-offline-outline"
+        title="El archivo ya no está disponible"
+        message="La copia local de este PDF se perdió o fue eliminada. Puedes quitarlo de tu biblioteca."
+        primaryAction={{ label: 'Quitar de la biblioteca', onPress: handleRemoveMissing }}
+        secondaryAction={{ label: 'Volver', onPress: goBackToLibrary }}
+      />
+    );
+  }
+
+  return (
+    <View style={styles.readerRoot}>
+      <Pdf
+        key={reloadKey}
+        ref={pdfRef}
+        source={source}
+        page={initialPage}
+        style={styles.pdf}
+        fitPolicy={0}
+        spacing={12}
+        enablePaging={false}
+        enableAnnotationRendering
+        enableDoubleTapZoom
+        showsVerticalScrollIndicator={false}
+        progressContainerStyle={styles.pdfProgress}
+        renderActivityIndicator={(progress) => (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator color={ReaderColors.accent} />
+            <AppText style={styles.loadingText}>
+              {progress > 0
+                ? `Cargando ${Math.round(progress * 100)}%`
+                : 'Abriendo documento…'}
+            </AppText>
+          </View>
+        )}
+        onLoadComplete={handleLoadComplete}
+        onPageChanged={handlePageChanged}
+        onError={(error) => setLoadError(error.message || 'No se pudo leer el archivo.')}
+        onPageSingleTap={() => setChromeVisible((visible) => !visible)}
+      />
+
+      <Animated.View pointerEvents="none" style={[styles.dimOverlay, dimStyle]} />
+
+      <Animated.View
+        pointerEvents={chromeVisible ? 'box-none' : 'none'}
+        style={[StyleSheet.absoluteFill, chromeStyle]}>
+        <View
+          style={[
+            styles.topBar,
+            {
+              paddingTop: insets.top + 6,
+              backgroundColor: 'rgba(14, 16, 15, 0.97)',
+              borderBottomColor: ReaderColors.border,
+            },
+          ]}>
+          <IconButton
+            name="arrow-back"
+            accessibilityLabel="Volver a la biblioteca"
+            onPress={goBackToLibrary}
+            color={ReaderColors.text}
+            size={21}
+          />
+
+          <View style={styles.topTitle}>
+            <AppText numberOfLines={1} style={styles.readerTitle}>
+              {book.title}
+            </AppText>
+            <AppText style={styles.readerSubtitle}>
+              {pageCount > 0 ? `Página ${currentPage} de ${pageCount}` : 'Abriendo documento…'}
+            </AppText>
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Ir a una página"
+            onPress={openGoTo}
+            hitSlop={8}
+            style={({ pressed }) => [styles.goToButton, pressed && styles.pressed]}>
+            <AppText style={styles.goToText}>Ir a…</AppText>
+          </Pressable>
+        </View>
+
+        <View
+          style={[
+            styles.bottomBar,
+            {
+              paddingBottom: insets.bottom + 6,
+              backgroundColor: 'rgba(14, 16, 15, 0.98)',
+              borderTopColor: ReaderColors.border,
+            },
+          ]}>
+          <ToolbarButton
+            icon="chevron-back"
+            label="Página anterior"
+            disabled={currentPage <= 1}
+            onPress={() => pdfRef.current?.setPage(Math.max(1, currentPage - 1))}
+          />
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Ir a una página"
+            onPress={openGoTo}
+            style={({ pressed }) => [styles.pageBlock, pressed && styles.pressed]}>
+            <AppText style={styles.pageNumber}>
+              {currentPage}
+              <AppText style={styles.pageTotal}> / {pageCount > 0 ? pageCount : '—'}</AppText>
+            </AppText>
+          </Pressable>
+
+          <ToolbarButton
+            icon="chevron-forward"
+            label="Página siguiente"
+            disabled={pageCount > 0 && currentPage >= pageCount}
+            onPress={() =>
+              pdfRef.current?.setPage(
+                pageCount > 0 ? Math.min(pageCount, currentPage + 1) : currentPage + 1
+              )
+            }
+          />
+
+          <View style={styles.toolbarDivider} />
+
+          <ToolbarButton
+            icon={dim > 0 ? 'moon' : 'moon-outline'}
+            label={dim > 0 ? 'Quitar atenuación' : 'Atenuar pantalla'}
+            active={dim > 0}
+            onPress={cycleDim}
+          />
+        </View>
+      </Animated.View>
+
+      {loadError && (
+        <View style={styles.errorOverlay}>
+          <View
+            style={[styles.errorCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <Ionicons name="alert-circle-outline" size={26} color={theme.accent} />
+            <AppText variant="title" style={styles.messageTitle}>
+              No se pudo abrir el PDF
+            </AppText>
+            <AppText variant="body" themeColor="textSecondary" style={styles.messageBody}>
+              {loadError}
+            </AppText>
+            <View style={styles.messageActions}>
+              <PressableScale
+                accessibilityRole="button"
+                accessibilityLabel="Reintentar"
+                onPress={handleRetry}
+                scaleTo={0.98}
+                style={[styles.primaryAction, { backgroundColor: theme.accent }]}>
+                <AppText variant="bodyStrong" themeColor="onAccent">
+                  Reintentar
+                </AppText>
+              </PressableScale>
+              <Pressable accessibilityRole="button" onPress={goBackToLibrary} hitSlop={8}>
+                <AppText variant="bodyStrong" themeColor="textSecondary">
+                  Volver
+                </AppText>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      )}
+
+      <GoToPageModal
+        visible={goToOpen}
+        value={goToText}
+        error={goToError}
+        pageCount={pageCount}
+        onChangeText={(text) => {
+          setGoToText(text.replace(/[^0-9]/g, ''));
+          setGoToError(null);
+        }}
+        onClose={() => setGoToOpen(false)}
+        onSubmit={submitGoTo}
+      />
+    </View>
+  );
+}
+
+function ToolbarButton({
+  icon,
+  label,
+  onPress,
+  disabled = false,
+  active = false,
+}: {
+  icon: IoniconName;
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  active?: boolean;
+}) {
+  return (
+    <PressableScale
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={onPress}
+      scaleTo={0.92}
+      style={[
+        styles.toolButton,
+        active && styles.toolButtonActive,
+        disabled && styles.toolButtonDisabled,
+      ]}>
+      <Ionicons
+        name={icon}
+        size={20}
+        color={active ? ReaderColors.accent : ReaderColors.text}
+      />
+    </PressableScale>
+  );
+}
+
+function GoToPageModal({
+  visible,
+  value,
+  error,
+  pageCount,
+  onChangeText,
+  onClose,
+  onSubmit,
+}: {
+  visible: boolean;
+  value: string;
+  error: string | null;
+  pageCount: number;
+  onChangeText: (text: string) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  const theme = useTheme();
+
+  return (
+    <Modal
+      animationType="fade"
+      transparent
+      statusBarTranslucent
+      visible={visible}
+      onRequestClose={onClose}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={styles.modalRoot}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Cerrar"
+          onPress={onClose}
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.64)' }]}
+        />
+
+        <View
+          style={[styles.modalCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+          <View style={styles.modalHeader}>
+            <AppText variant="title">Ir a una página</AppText>
+            <AppText variant="caption" themeColor="textSecondary">
+              {pageCount > 0
+                ? `Este documento tiene ${pageCount} páginas.`
+                : 'Escribe el número de página al que quieres saltar.'}
+            </AppText>
+          </View>
+
+          <TextInput
+            autoFocus
+            value={value}
+            onChangeText={onChangeText}
+            onSubmitEditing={onSubmit}
+            keyboardType="number-pad"
+            returnKeyType="go"
+            maxLength={5}
+            selectTextOnFocus
+            placeholder="Número de página"
+            placeholderTextColor={theme.textMuted}
+            selectionColor={theme.accent}
+            underlineColorAndroid="transparent"
+            style={[
+              styles.modalInput,
+              {
+                color: theme.text,
+                borderBottomColor: theme.borderStrong,
+                fontFamily: FontFamily.bodySemiBold,
+              },
+            ]}
+          />
+
+          {error && (
+            <AppText variant="caption" themeColor="danger">
+              {error}
+            </AppText>
+          )}
+
+          <View style={styles.modalActions}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={onClose}
+              hitSlop={8}
+              style={({ pressed }) => [styles.modalCancel, pressed && styles.pressed]}>
+              <AppText variant="bodyStrong" themeColor="textSecondary">
+                Cancelar
+              </AppText>
+            </Pressable>
+
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel="Ir a la página"
+              onPress={onSubmit}
+              scaleTo={0.98}
+              style={[styles.modalSubmit, { backgroundColor: theme.accent }]}>
+              <AppText variant="bodyStrong" themeColor="onAccent">
+                Ir a la página
+              </AppText>
+            </PressableScale>
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: READER_BACKGROUND,
+  },
+  readerRoot: {
+    flex: 1,
+    backgroundColor: READER_BACKGROUND,
+  },
+  pdf: {
+    flex: 1,
+    width: '100%',
+    backgroundColor: READER_BACKGROUND,
+  },
+  pdfProgress: {
+    backgroundColor: READER_BACKGROUND,
+  },
+  loadingBox: {
+    alignItems: 'center',
+    gap: Spacing.md,
+  },
+  loadingText: {
+    color: ReaderColors.textMuted,
+    fontFamily: FontFamily.bodyMedium,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  dimOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: '#000000',
+  },
+  topBar: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    paddingHorizontal: Spacing.lg,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  topTitle: {
+    flex: 1,
+    gap: 1,
+  },
+  readerTitle: {
+    color: ReaderColors.text,
+    fontFamily: FontFamily.display,
+    fontSize: 16,
+    lineHeight: 21,
+    letterSpacing: -0.2,
+  },
+  readerSubtitle: {
+    color: ReaderColors.textMuted,
+    fontFamily: FontFamily.bodyMedium,
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontVariant: ['tabular-nums'],
+  },
+  goToButton: {
+    height: 40,
+    paddingHorizontal: Spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  goToText: {
+    color: ReaderColors.accent,
+    fontFamily: FontFamily.bodySemiBold,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  bottomBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: Spacing.md,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  toolButton: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  toolButtonActive: {
+    backgroundColor: 'rgba(154, 199, 178, 0.13)',
+  },
+  toolButtonDisabled: {
+    opacity: 0.26,
+  },
+  pageBlock: {
+    minWidth: 92,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pageNumber: {
+    color: ReaderColors.text,
+    fontFamily: FontFamily.bodySemiBold,
+    fontSize: 15,
+    lineHeight: 20,
+    fontVariant: ['tabular-nums'],
+  },
+  pageTotal: {
+    color: ReaderColors.textMuted,
+    fontFamily: FontFamily.bodyMedium,
+    fontSize: 11,
+  },
+  toolbarDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 22,
+    backgroundColor: ReaderColors.borderStrong,
+    marginHorizontal: 2,
+  },
+  pressed: {
+    opacity: 0.6,
+  },
+  errorOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(8, 10, 9, 0.78)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: Spacing.xl,
+  },
+  errorCard: {
+    width: '100%',
+    maxWidth: 360,
+    borderRadius: Radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: Spacing.xl,
+    alignItems: 'center',
+    gap: Spacing.sm,
+  },
+  messageScreen: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: Spacing.xl,
+  },
+  messageCard: {
+    width: '100%',
+    maxWidth: 360,
+    borderRadius: Radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: Spacing.xl,
+    alignItems: 'center',
+    gap: Spacing.sm,
+  },
+  messageTitle: {
+    textAlign: 'center',
+    fontSize: 22,
+    lineHeight: 28,
+  },
+  messageBody: {
+    textAlign: 'center',
+    marginBottom: Spacing.sm,
+  },
+  messageActions: {
+    width: '100%',
+    alignItems: 'center',
+    gap: Spacing.md,
+    marginTop: Spacing.xs,
+  },
+  primaryAction: {
+    height: 48,
+    width: '100%',
+    borderRadius: Radius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: Spacing.lg,
+  },
+  modalRoot: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: Spacing.xl,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: Radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: Spacing.xl,
+    gap: Spacing.md,
+  },
+  modalHeader: {
+    gap: Spacing.xs,
+  },
+  modalInput: {
+    height: 54,
+    borderBottomWidth: 1,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    fontSize: 22,
+  },
+  modalActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    marginTop: Spacing.sm,
+  },
+  modalCancel: {
+    height: 46,
+    paddingHorizontal: Spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalSubmit: {
+    flex: 1,
+    height: 46,
+    borderRadius: Radius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

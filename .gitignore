@@ -41,3 +41,11 @@ example
 # generated native folders
 /ios
 /android
+
+# local build/test artifacts
+/gradle-build.log
+/emulator.log
+/emulator.err.log
+/logcat*.txt
+/dist-check
+/tmp
