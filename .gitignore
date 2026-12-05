@@ -49,3 +49,25 @@ example
 /logcat*.txt
 /dist-check
 /tmp
+
+# Local AI coding-agent configuration, rules and skill packs
+.agents/
+.claude/
+.codex/
+.cursor/
+.continue/
+.opencode/
+.windsurf/
+.junie/
+.roo/
+.kiro/
+.aider*
+
+# Agent instruction files and skill-manager lockfile
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+COPILOT.md
+skills-lock.json
+.github/copilot-instructions.md
+.github/instructions/
