@@ -3,14 +3,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { useKeepAwake } from 'expo-keep-awake';
 import { router, useLocalSearchParams } from 'expo-router';
+import * as Sharing from 'expo-sharing';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   TextInput,
   View,
@@ -27,12 +30,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppText } from '@/components/app-text';
 import { IconButton } from '@/components/icon-button';
 import { PressableScale } from '@/components/pressable-scale';
+import { ReaderTabsTray } from '@/components/reader-tabs-tray';
 import { Duration, Ease } from '@/constants/motion';
 import { FontFamily, Radius, ReaderColors, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { bookFileExists, fileForBook } from '@/lib/library-files';
 import { useLibrary } from '@/lib/library-store';
-import type { Book } from '@/types/library';
+import type { Book, Bookmark } from '@/types/library';
 
 const READER_BACKGROUND = ReaderColors.background;
 const DIM_STORAGE_KEY = 'readthepdf.reader.dim';
@@ -140,7 +144,20 @@ export default function ReaderRoute() {
 function PdfReader({ book }: { book: Book }) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const { updateProgress, markOpened, removeBook } = useLibrary();
+  const {
+    books,
+    readerTabs,
+    updateProgress,
+    markOpened,
+    removeBook,
+    saveBook,
+    activateReaderTab,
+    closeReaderTab,
+    addBookmark,
+    updateBookmark,
+    removeBookmark,
+    getFileUri,
+  } = useLibrary();
 
   useKeepAwake();
 
@@ -155,10 +172,16 @@ function PdfReader({ book }: { book: Book }) {
   const [goToOpen, setGoToOpen] = useState(false);
   const [goToText, setGoToText] = useState(String(initialPage));
   const [goToError, setGoToError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [trayOpen, setTrayOpen] = useState(false);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [bookmarkLabel, setBookmarkLabel] = useState('');
+  const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
 
   const pdfRef = useRef<PdfRef>(null);
-  const fileName = book.fileName;
-  const source = useMemo(() => ({ uri: fileForBook({ fileName }).uri, cache: false }), [fileName]);
+  // Keep the URI this reader mounted with. Saving copies the file to Guardados,
+  // but the copy that is already open stays available until the reader closes.
+  const [source] = useState(() => ({ uri: fileForBook(book).uri, cache: false }));
 
   const chromeOpacity = useSharedValue(1);
   const dimOpacity = useSharedValue(0);
@@ -174,6 +197,127 @@ function PdfReader({ book }: { book: Book }) {
   useEffect(() => {
     markOpened(book.id);
   }, [book.id, markOpened]);
+
+  useEffect(() => {
+    activateReaderTab(book.id);
+  }, [activateReaderTab, book.id]);
+
+  const openTabs = useMemo(
+    () =>
+      readerTabs
+        .map((tabId) => books.find((item) => item.id === tabId))
+        .filter((tab): tab is Book => Boolean(tab)),
+    [books, readerTabs]
+  );
+
+  const handleSave = () => {
+    if (saving || book.isSaved) {
+      return;
+    }
+
+    setSaving(true);
+    saveBook(book.id)
+      .then(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success))
+      .catch((error: unknown) => {
+        Alert.alert(
+          'No se pudo guardar',
+          error instanceof Error ? error.message : 'Inténtalo otra vez.'
+        );
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const selectTab = (id: string) => {
+    if (id === book.id) {
+      setTrayOpen(false);
+      return;
+    }
+
+    activateReaderTab(id);
+    setTrayOpen(false);
+    router.setParams({ id });
+    void Haptics.selectionAsync();
+  };
+
+  const closeTab = (id: string) => {
+    const nextId = closeReaderTab(id);
+    void Haptics.selectionAsync();
+
+    if (id !== book.id) {
+      return;
+    }
+
+    if (nextId) {
+      router.setParams({ id: nextId });
+    } else {
+      goBackToLibrary();
+    }
+  };
+
+  const currentBookmark = useMemo(
+    () => book.bookmarks.find((bookmark) => bookmark.page === currentPage) ?? null,
+    [book.bookmarks, currentPage]
+  );
+
+  const handleShare = async () => {
+    if (!bookFileExists(book)) {
+      Alert.alert('Archivo no encontrado', 'La copia local de este PDF ya no está disponible.');
+      return;
+    }
+
+    try {
+      const available = await Sharing.isAvailableAsync();
+      if (!available) {
+        Alert.alert('No se puede compartir', 'Compartir no está disponible en este dispositivo.');
+        return;
+      }
+
+      await Sharing.shareAsync(getFileUri(book), {
+        mimeType: 'application/pdf',
+        dialogTitle: book.title,
+        UTI: 'com.adobe.pdf',
+      });
+    } catch (error) {
+      Alert.alert(
+        'No se pudo compartir',
+        error instanceof Error ? error.message : 'Inténtalo otra vez.'
+      );
+    }
+  };
+
+  const effectiveEditingBookmarkId = editingBookmarkId ?? currentBookmark?.id ?? null;
+
+  const openBookmarks = () => {
+    const pageBookmark = book.bookmarks.find((bookmark) => bookmark.page === currentPage) ?? null;
+    setEditingBookmarkId(pageBookmark?.id ?? null);
+    setBookmarkLabel(pageBookmark?.label ?? `Página ${currentPage}`);
+    setBookmarksOpen(true);
+  };
+
+  const saveBookmark = () => {
+    const label = bookmarkLabel.trim() || `Página ${currentPage}`;
+    if (effectiveEditingBookmarkId) {
+      updateBookmark(book.id, effectiveEditingBookmarkId, label);
+    } else {
+      addBookmark(book.id, currentPage, label);
+    }
+    setBookmarkLabel(label);
+    void Haptics.selectionAsync();
+  };
+
+  const startEditBookmark = (bookmark: Bookmark) => {
+    setEditingBookmarkId(bookmark.id);
+    setBookmarkLabel(bookmark.label);
+  };
+
+  const goToBookmark = (bookmark: Bookmark) => {
+    pdfRef.current?.setPage(bookmark.page);
+    setCurrentPage(bookmark.page);
+    setBookmarksOpen(false);
+    setChromeVisible(true);
+    updateProgress(book.id, bookmark.page, pageCount || undefined);
+    void Haptics.selectionAsync();
+  };
 
   useEffect(() => {
     let active = true;
@@ -346,6 +490,32 @@ function PdfReader({ book }: { book: Book }) {
             </AppText>
           </View>
 
+          <IconButton
+            name="share-outline"
+            accessibilityLabel="Compartir PDF"
+            onPress={() => void handleShare()}
+            color={ReaderColors.text}
+            size={20}
+          />
+
+          {!book.isSaved && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Guardar en Guardados"
+              accessibilityState={{ disabled: saving }}
+              disabled={saving}
+              onPress={handleSave}
+              hitSlop={8}
+              style={({ pressed }) => [
+                styles.saveButton,
+                pressed && styles.pressed,
+                saving && styles.savingButton,
+              ]}>
+              <Ionicons name="download-outline" size={15} color={ReaderColors.accent} />
+              <AppText style={styles.saveText}>{saving ? 'Guardando…' : 'Guardar'}</AppText>
+            </Pressable>
+          )}
+
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Ir a una página"
@@ -397,13 +567,36 @@ function PdfReader({ book }: { book: Book }) {
           <View style={styles.toolbarDivider} />
 
           <ToolbarButton
+            icon={currentBookmark ? 'bookmark' : 'bookmark-outline'}
+            label={currentBookmark ? 'Ver marcadores' : 'Añadir marcador'}
+            active={Boolean(currentBookmark)}
+            onPress={openBookmarks}
+          />
+
+          <ToolbarButton
             icon={dim > 0 ? 'moon' : 'moon-outline'}
             label={dim > 0 ? 'Quitar atenuación' : 'Atenuar pantalla'}
             active={dim > 0}
             onPress={cycleDim}
           />
+
+          <ToolbarButton
+            icon="albums-outline"
+            label="Pestañas abiertas"
+            onPress={() => setTrayOpen(true)}
+          />
         </View>
       </Animated.View>
+
+      <ReaderTabsTray
+        tabs={openTabs}
+        activeBookId={book.id}
+        open={trayOpen}
+        showHandle={!chromeVisible}
+        onOpenChange={setTrayOpen}
+        onSelect={selectTab}
+        onCloseTab={closeTab}
+      />
 
       {loadError && (
         <View style={styles.errorOverlay}>
@@ -436,6 +629,30 @@ function PdfReader({ book }: { book: Book }) {
           </View>
         </View>
       )}
+
+      <BookmarksModal
+        visible={bookmarksOpen}
+        currentPage={currentPage}
+        bookmarks={book.bookmarks}
+        label={bookmarkLabel}
+        editing={effectiveEditingBookmarkId !== null}
+        onChangeLabel={setBookmarkLabel}
+        onSave={saveBookmark}
+        onClose={() => {
+          setBookmarksOpen(false);
+          setEditingBookmarkId(null);
+        }}
+        onGoTo={goToBookmark}
+        onEdit={startEditBookmark}
+        onDelete={(bookmarkId) => {
+          removeBookmark(book.id, bookmarkId);
+          if (editingBookmarkId === bookmarkId) {
+            setEditingBookmarkId(null);
+            setBookmarkLabel(`Página ${currentPage}`);
+          }
+          void Haptics.selectionAsync();
+        }}
+      />
 
       <GoToPageModal
         visible={goToOpen}
@@ -484,6 +701,146 @@ function ToolbarButton({
         color={active ? ReaderColors.accent : ReaderColors.text}
       />
     </PressableScale>
+  );
+}
+
+function BookmarksModal({
+  visible,
+  currentPage,
+  bookmarks,
+  label,
+  editing,
+  onChangeLabel,
+  onSave,
+  onClose,
+  onGoTo,
+  onEdit,
+  onDelete,
+}: {
+  visible: boolean;
+  currentPage: number;
+  bookmarks: Bookmark[];
+  label: string;
+  editing: boolean;
+  onChangeLabel: (text: string) => void;
+  onSave: () => void;
+  onClose: () => void;
+  onGoTo: (bookmark: Bookmark) => void;
+  onEdit: (bookmark: Bookmark) => void;
+  onDelete: (bookmarkId: string) => void;
+}) {
+  const theme = useTheme();
+
+  return (
+    <Modal animationType="fade" transparent statusBarTranslucent visible={visible} onRequestClose={onClose}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={styles.modalRoot}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Cerrar"
+          onPress={onClose}
+          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.64)' }]}
+        />
+        <View style={[styles.modalCard, styles.bookmarksCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+          <View style={styles.modalHeader}>
+            <AppText variant="title">Marcadores</AppText>
+            <AppText variant="caption" themeColor="textSecondary">
+              Guarda páginas importantes y ponles un nombre.
+            </AppText>
+          </View>
+
+          <TextInput
+            value={label}
+            onChangeText={onChangeLabel}
+            onSubmitEditing={onSave}
+            placeholder={`Nombre (p. ej. Página ${currentPage})`}
+            placeholderTextColor={theme.textMuted}
+            selectionColor={theme.accent}
+            returnKeyType="done"
+            maxLength={60}
+            underlineColorAndroid="transparent"
+            style={[
+              styles.bookmarkInput,
+              {
+                color: theme.text,
+                borderBottomColor: theme.borderStrong,
+                fontFamily: FontFamily.body,
+              },
+            ]}
+          />
+
+          <View style={styles.bookmarkActions}>
+            <AppText variant="caption" themeColor="textMuted" style={styles.bookmarkCurrent}>
+              Página actual: {currentPage}
+            </AppText>
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel={editing ? 'Guardar cambios del marcador' : 'Añadir marcador'}
+              onPress={onSave}
+              scaleTo={0.98}
+              style={[styles.bookmarkSave, { backgroundColor: theme.accent }]}>
+              <AppText variant="bodyStrong" themeColor="onAccent">
+                {editing ? 'Guardar' : 'Añadir'}
+              </AppText>
+            </PressableScale>
+          </View>
+
+          <ScrollView style={styles.bookmarkList} contentContainerStyle={styles.bookmarkListContent}>
+            {bookmarks.length === 0 ? (
+              <AppText variant="body" themeColor="textSecondary" style={styles.bookmarkEmpty}>
+                Aún no hay marcadores.
+              </AppText>
+            ) : (
+              bookmarks.map((bookmark) => (
+                <View
+                  key={bookmark.id}
+                  style={[styles.bookmarkRow, { borderBottomColor: theme.border }]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Ir a ${bookmark.label}, página ${bookmark.page}`}
+                    onPress={() => onGoTo(bookmark)}
+                    style={({ pressed }) => [styles.bookmarkMain, pressed && styles.pressed]}>
+                    <AppText variant="bodyStrong" numberOfLines={1}>
+                      {bookmark.label}
+                    </AppText>
+                    <AppText variant="caption" themeColor="textSecondary">
+                      Página {bookmark.page}
+                    </AppText>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Renombrar ${bookmark.label}`}
+                    onPress={() => onEdit(bookmark)}
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.bookmarkIcon, pressed && styles.pressed]}>
+                    <Ionicons name="pencil-outline" size={17} color={theme.textSecondary} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Eliminar ${bookmark.label}`}
+                    onPress={() => onDelete(bookmark.id)}
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.bookmarkIcon, pressed && styles.pressed]}>
+                    <Ionicons name="trash-outline" size={17} color={theme.danger} />
+                  </Pressable>
+                </View>
+              ))
+            )}
+          </ScrollView>
+
+          <Pressable
+            accessibilityRole="button"
+            onPress={onClose}
+            hitSlop={8}
+            style={({ pressed }) => [styles.modalCancel, styles.bookmarkClose, pressed && styles.pressed]}>
+            <AppText variant="bodyStrong" themeColor="textSecondary">
+              Cerrar
+            </AppText>
+          </Pressable>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
   );
 }
 
@@ -656,6 +1013,24 @@ const styles = StyleSheet.create({
     lineHeight: 15,
     fontVariant: ['tabular-nums'],
   },
+  saveButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    height: 40,
+    paddingHorizontal: Spacing.sm,
+    borderRadius: Radius.sm,
+    backgroundColor: 'rgba(154, 199, 178, 0.12)',
+  },
+  savingButton: {
+    opacity: 0.6,
+  },
+  saveText: {
+    color: ReaderColors.accent,
+    fontFamily: FontFamily.bodySemiBold,
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
   goToButton: {
     height: 40,
     paddingHorizontal: Spacing.sm,
@@ -820,5 +1195,62 @@ const styles = StyleSheet.create({
     borderRadius: Radius.sm,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  bookmarksCard: {
+    maxWidth: 380,
+    maxHeight: '78%',
+  },
+  bookmarkInput: {
+    height: 44,
+    borderBottomWidth: 1,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    fontSize: 16,
+  },
+  bookmarkActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+  },
+  bookmarkCurrent: {
+    flex: 1,
+  },
+  bookmarkSave: {
+    height: 38,
+    paddingHorizontal: Spacing.lg,
+    borderRadius: Radius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bookmarkList: {
+    flexGrow: 0,
+  },
+  bookmarkListContent: {
+    gap: 0,
+  },
+  bookmarkEmpty: {
+    textAlign: 'center',
+    paddingVertical: Spacing.lg,
+  },
+  bookmarkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: Spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.xs,
+  },
+  bookmarkMain: {
+    flex: 1,
+    gap: 2,
+    paddingVertical: 2,
+  },
+  bookmarkIcon: {
+    width: 34,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bookmarkClose: {
+    alignSelf: 'flex-end',
   },
 });

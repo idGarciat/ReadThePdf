@@ -18,6 +18,32 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${value.toFixed(decimals).replace('.', ',')} ${units[unitIndex]}`;
 }
 
+export function formatDate(timestamp: number | null | undefined): string {
+  if (!timestamp) {
+    return 'Nunca';
+  }
+
+  return new Intl.DateTimeFormat('es-ES', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  }).format(new Date(timestamp));
+}
+
+export function formatDateTime(timestamp: number | null | undefined): string {
+  if (!timestamp) {
+    return 'Nunca';
+  }
+
+  return new Intl.DateTimeFormat('es-ES', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(timestamp));
+}
+
 export function stripPdfExtension(fileName: string): string {
   const title = fileName.replace(/\.pdf$/i, '').trim();
   return title.length > 0 ? title : 'Documento sin título';

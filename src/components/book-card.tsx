@@ -42,6 +42,11 @@ export function BookCard({ book, onOpen, onMenu }: BookCardProps) {
           <AppText variant="caption" themeColor="textMuted" numberOfLines={1}>
             {bookMeta(book)}
           </AppText>
+          {!book.isSaved && (
+            <AppText variant="caption" themeColor="accent" numberOfLines={1}>
+              Solo en Recientes
+            </AppText>
+          )}
           {showProgress && (
             <ProgressBar
               progress={progress}

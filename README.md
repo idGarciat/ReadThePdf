@@ -6,9 +6,11 @@ La v1 está construida con **Expo SDK 58 / React Native 0.88** y usa un visor PD
 
 ## Funciones incluidas
 
-- Importar uno o varios PDFs con el selector del sistema.
-- Biblioteca con portadas generadas, búsqueda por título, tamaño y número de páginas.
-- Continuar leyendo con progreso guardado por documento.
+- Importar uno o varios PDFs con el selector del sistema o abrirlos con ReadThePDF desde «Abrir con» en Android.
+- Biblioteca con pestañas «Recientes» y «Guardados», portadas generadas, búsqueda por título, tamaño y número de páginas.
+- Los PDFs abiertos desde otra app se copian a Recientes; solo pasan a Guardados cuando el usuario pulsa «Guardar».
+- Recientes conserva la copia local hasta que el usuario la elimina, incluso si se cierra la app.
+- Continuar leyendo con progreso guardado por documento; el lector puede restaurar varias pestañas abiertas.
 - Visor con desplazamiento continuo, zoom con pellizco y doble toque.
 - Salto rápido a una página concreta.
 - Modo de atenuación nocturna (3 niveles) y controles que se ocultan al tocar la página.
@@ -22,8 +24,8 @@ La interfaz es deliberadamente editorial y quieta: papel frío, tinta casi negra
 
 - **Tipografía**: Fraunces (títulos y portadas) e Instrument Sans (interfaz), cargadas con `expo-font` mientras se retiene el splash.
 - **Portadas**: planas, con seis tintas desaturadas, marco fino, título y un código estable derivado del nombre del archivo. Sirven para reconocer el documento, no para decorar.
-- **Biblioteca**: cabecera tipográfica, buscador de línea inferior, banda «Seguir leyendo» separada por filetes, rejilla de dos columnas y una barra inferior para añadir PDFs.
-- **Lector**: barras sólidas con filete, numeración tabular `07 / 12`, salto de página como acción de texto y atenuación en tres niveles.
+- **Biblioteca**: cabecera tipográfica, buscador de línea inferior y pestañas «Recientes» (abiertos últimamente) y «Guardados» (solo los que el usuario guardó), con rejilla de dos columnas y barra inferior para añadir PDFs.
+- **Lector**: barras sólidas con filete, numeración tabular `07 / 12`, salto de página, atenuación en tres niveles y pestañas de lectura que se despliegan con un gesto desde abajo.
 - **Movimiento**: 120 ms en la pulsación, 180–220 ms en los fundidos y ~300 ms en la hoja de opciones, con `useReducedMotion` y háptica. Las listas no escalonan su entrada.
 - **Temas**: claro y oscuro siguen al sistema; el lector mantiene siempre su propia superficie oscura.
 
@@ -87,7 +89,7 @@ adb push documento.pdf /sdcard/Download/
 adb shell am start -n com.readthepdf.app/.MainActivity
 ```
 
-Prueba el flujo completo: importar, abrir, desplazar, hacer zoom (pellizco o doble toque), saltar de página, activar la atenuación, volver a la biblioteca y comprobar que «Continuar leyendo» conserva la página tras cerrar y reabrir la app.
+Prueba el flujo completo: importar, abrir, desplazar, hacer zoom (pellizco o doble toque), saltar de página, activar la atenuación, tocar varias tarjetas para abrir pestañas, deslizar hacia arriba desde la zona inferior para ver la bandeja de pestañas, volver a la biblioteca y comprobar que la página y las pestañas se restauran tras cerrar y reabrir la app. Abre un PDF desde otra app y confirma que aparece en «Recientes» hasta que pulses «Guardar».
 
 Para compilar en la nube (sin Android Studio) con el perfil `preview` de `eas.json`:
 
@@ -112,15 +114,17 @@ npx eas-cli@latest build --platform android --profile preview
 ```
 src/
   app/
-    _layout.tsx          Stack de Expo Router y proveedor de biblioteca
-    index.tsx            Biblioteca: importar, buscar, continuar, renombrar y borrar
-    reader.tsx           Visor PDF, progreso, salto de página y atenuación
-  components/            UI reutilizable (portadas, tarjetas, hojas modales, press/pulse…)
+    _layout.tsx          Stack de Expo Router, proveedor de biblioteca y restauración de pestañas
+    index.tsx            Biblioteca: importar, buscar, guardar, renombrar y borrar
+    reader.tsx           Visor PDF, progreso, salto de página, atenuación y pestañas
+    incoming-document.tsx  Recepción de PDFs abiertos desde otras apps
+    +native-intent.ts    Redirección de URIs externas a la pantalla de recepción
+  components/            UI reutilizable (portadas, tarjetas, hojas modales, bandeja de pestañas, press/pulse…)
   constants/theme.ts     Paleta clara/oscura, tipografía, espaciados y tintas de portada
   constants/motion.ts    Duraciones, curvas y muelle compartidos por toda la app
   hooks/use-theme.ts     Tema según el sistema
   lib/
-    library-store.tsx    Estado + persistencia local (AsyncStorage)
+    library-store.tsx    Estado + persistencia local (biblioteca y pestañas)
     library-files.ts     Copia, comprobación y borrado de PDFs
     format.ts            Utilidades de formato
   types/library.ts       Modelo de datos
@@ -131,8 +135,9 @@ plugins/with-cmake-version.js  Fija CMake 3.31.4 en el proyecto Android
 
 ## Datos y privacidad
 
-- Los PDFs se copian a `documentDirectory/pdfs/` dentro del almacenamiento privado de la app.
-- Los metadatos y el progreso se guardan en AsyncStorage (`readthepdf.library.v1`).
+- Los PDFs guardados se copian a `documentDirectory/pdfs/` dentro del almacenamiento privado de la app.
+- Los PDFs abiertos desde otra app aún no guardados viven en `documentDirectory/recent-pdfs/` hasta que el usuario pulsa «Guardar».
+- Los metadatos y el progreso se guardan en AsyncStorage (`readthepdf.library.v1`); las pestañas abiertas se restauran desde `readthepdf.reader-tabs.v1`.
 - La app no incluye analítica, cuentas ni red. Desinstalarla borra todos los documentos importados.
 
 ## Limitaciones de la v1

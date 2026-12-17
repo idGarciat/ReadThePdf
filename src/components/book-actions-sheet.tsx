@@ -26,16 +26,19 @@ import { PressableScale } from '@/components/pressable-scale';
 import { Duration, Ease, SHEET_OFFSET, SheetSpring } from '@/constants/motion';
 import { FontFamily, Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { formatBytes, formatDateTime } from '@/lib/format';
 import type { Book } from '@/types/library';
 
 type BookActionsSheetProps = {
   book: Book | null;
   onClose: () => void;
   onRename: (id: string, title: string) => void;
+  onSave: (book: Book) => void;
+  onShare: (book: Book) => void;
   onDelete: (book: Book) => void;
 };
 
-export function BookActionsSheet({ book, onClose, onRename, onDelete }: BookActionsSheetProps) {
+export function BookActionsSheet({ book, onClose, onRename, onSave, onShare, onDelete }: BookActionsSheetProps) {
   return (
     <Modal
       animationType="none"
@@ -49,6 +52,8 @@ export function BookActionsSheet({ book, onClose, onRename, onDelete }: BookActi
           book={book}
           onClose={onClose}
           onRename={onRename}
+          onSave={onSave}
+          onShare={onShare}
           onDelete={onDelete}
         />
       )}
@@ -60,6 +65,8 @@ function BookActionsSheetBody({
   book,
   onClose,
   onRename,
+  onSave,
+  onShare,
   onDelete,
 }: BookActionsSheetProps & { book: Book }) {
   const theme = useTheme();
@@ -119,7 +126,9 @@ function BookActionsSheetBody({
   const confirmDelete = () => {
     Alert.alert(
       'Eliminar documento',
-      `Se quitará «${book.title}» de tu biblioteca y se borrará la copia local. El archivo original que importaste no se modifica.`,
+      book.isSaved
+        ? `Se quitará «${book.title}» de Guardados y Recientes y se borrará la copia local. El archivo original no se modifica.`
+        : `Se quitará «${book.title}» de Recientes y se borrará la copia local. El archivo original no se modifica.`,
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -131,6 +140,22 @@ function BookActionsSheetBody({
           },
         },
       ]
+    );
+  };
+
+  const showDetails = () => {
+    const status = book.isSaved ? 'Guardado' : 'Solo en Recientes';
+    const lastOpened = formatDateTime(book.lastOpenedAt);
+    const added = formatDateTime(book.addedAt);
+    const bookmarks =
+      book.bookmarks.length === 0
+        ? 'Ninguno'
+        : `${book.bookmarks.length} ${book.bookmarks.length === 1 ? 'marcador' : 'marcadores'}`;
+
+    Alert.alert(
+      'Detalles',
+      `Nombre: ${book.title}\nPáginas: ${book.pageCount ?? 'Desconocidas'}\nTamaño: ${formatBytes(book.size)}\nEstado: ${status}\nAgregado: ${added}\nÚltima apertura: ${lastOpened}\nMarcadores: ${bookmarks}`,
+      [{ text: 'Cerrar' }]
     );
   };
 
@@ -232,22 +257,62 @@ function BookActionsSheetBody({
             </AppText>
           </PressableScale>
 
+          {!book.isSaved && (
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel="Guardar en Guardados"
+              onPress={() => {
+                onSave(book);
+                requestClose();
+              }}
+              scaleTo={0.98}
+              style={[styles.saveRecentButton, { backgroundColor: theme.accentSoft }]}>
+              <Ionicons name="bookmark-outline" size={18} color={theme.accent} />
+              <AppText variant="bodyStrong" themeColor="accent">
+                Guardar en Guardados
+              </AppText>
+            </PressableScale>
+          )}
+
+          <View style={styles.actionRow}>
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel="Compartir PDF"
+              onPress={() => {
+                onShare(book);
+              }}
+              scaleTo={0.98}
+              style={[styles.actionButton, { borderColor: theme.borderStrong }]}>
+              <Ionicons name="share-outline" size={18} color={theme.text} />
+              <AppText variant="bodyStrong">Compartir</AppText>
+            </PressableScale>
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel="Ver detalles"
+              onPress={showDetails}
+              scaleTo={0.98}
+              style={[styles.actionButton, { borderColor: theme.borderStrong }]}>
+              <Ionicons name="information-circle-outline" size={18} color={theme.text} />
+              <AppText variant="bodyStrong">Detalles</AppText>
+            </PressableScale>
+          </View>
+
           <View style={[styles.separator, { backgroundColor: theme.border }]} />
 
           <PressableScale
             accessibilityRole="button"
-            accessibilityLabel="Eliminar documento"
+            accessibilityLabel={book.isSaved ? 'Eliminar de Guardados' : 'Eliminar de Recientes'}
             onPress={confirmDelete}
             scaleTo={0.98}
             style={styles.deleteButton}>
             <Ionicons name="trash-outline" size={18} color={theme.danger} />
             <AppText variant="bodyStrong" themeColor="danger">
-              Eliminar de la biblioteca
+              {book.isSaved ? 'Eliminar de Guardados' : 'Eliminar de Recientes'}
             </AppText>
           </PressableScale>
 
           <AppText variant="caption" themeColor="textMuted" style={styles.note}>
-            Se borra la copia guardada en la app. Tu archivo original no se toca.
+            Se borra la copia de ReadThePDF. Tu archivo original no se toca.
           </AppText>
         </Animated.View>
       </KeyboardAvoidingView>
@@ -314,6 +379,28 @@ const styles = StyleSheet.create({
     gap: Spacing.sm,
     height: 50,
     borderRadius: Radius.sm,
+  },
+  saveRecentButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: Spacing.sm,
+    height: 48,
+    borderRadius: Radius.sm,
+  },
+  actionRow: {
+    flexDirection: 'row',
+    gap: Spacing.sm,
+  },
+  actionButton: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: Spacing.xs,
+    height: 44,
+    borderRadius: Radius.sm,
+    borderWidth: 1,
   },
   separator: {
     height: StyleSheet.hairlineWidth,

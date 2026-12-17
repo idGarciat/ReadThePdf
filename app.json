@@ -1,4 +1,4 @@
-﻿{
+{
   "expo": {
     "name": "ReadThePDF",
     "slug": "readthepdf",
@@ -15,6 +15,18 @@
     },
     "android": {
       "package": "com.readthepdf.app",
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "category": [
+            "DEFAULT",
+            "BROWSABLE"
+          ],
+          "data": {
+            "mimeType": "application/pdf"
+          }
+        }
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#101412",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -37,7 +49,10 @@
         }
       ],
       "react-native-blob-util",
-      "./plugins/with-cmake-version"
+      "./plugins/with-cmake-version",
+      "expo-status-bar",
+      "expo-sharing",
+      "./plugins/with-share-queries"
     ],
     "experiments": {
       "typedRoutes": true,
