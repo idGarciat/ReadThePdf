@@ -2,7 +2,7 @@
   "expo": {
     "name": "ReadThePDF",
     "slug": "readthepdf",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "readthepdf",
@@ -15,6 +15,7 @@
     },
     "android": {
       "package": "com.readthepdf.app",
+      "versionCode": 3,
       "intentFilters": [
         {
           "action": "VIEW",
@@ -52,6 +53,7 @@
       "./plugins/with-cmake-version",
       "expo-status-bar",
       "expo-sharing",
+      "./plugins/with-android-release-size",
       "./plugins/with-share-queries",
       [
         "react-native-pdf-jsi",
