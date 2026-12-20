@@ -54,6 +54,14 @@ const READER_BACKGROUND = ReaderColors.background;
 const DIM_STORAGE_KEY = 'readthepdf.reader.dim';
 const DIM_LEVELS = [0, 0.35, 0.6] as const;
 
+// PDFs with a real text layer are vector-based and stay sharp at any zoom.
+// Scanned PDFs are raster images (typically 300 DPI): the viewer fits a page to
+// the screen width at ~127 DPI, so ~2.5x is already their native resolution.
+// Asking for more makes PDFium render oversized tiles, which either get
+// upscaled from the scan or fail and leave a stretched base bitmap in place.
+const MAX_SCALE_TEXT_PDF = 8;
+const MAX_SCALE_SCANNED_PDF = 2.5;
+
 type IoniconName = ComponentProps<typeof Ionicons>['name'];
 
 function goBackToLibrary() {
@@ -576,7 +584,7 @@ function PdfReader({ book }: { book: Book }) {
         enablePaging={false}
         enableAnnotationRendering
         enableDoubleTapZoom
-        maxScale={8}
+        maxScale={hasTextLayer ? MAX_SCALE_TEXT_PDF : MAX_SCALE_SCANNED_PDF}
         showsVerticalScrollIndicator={false}
         highlights={highlights}
         renderActivityIndicator={(progress: PdfLoadProgress | null) => {
