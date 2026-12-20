@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Linking,
   Pressable,
   StyleSheet,
   TextInput,
@@ -25,6 +26,12 @@ import { PressableScale } from '@/components/pressable-scale';
 import { ProgressBar } from '@/components/progress-bar';
 import { FontFamily, Radius, ScreenPadding, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import {
+  checkForAppUpdate,
+  dismissAppUpdate,
+  getCurrentVersion,
+  type AppUpdateInfo,
+} from '@/lib/app-update';
 import { bookMeta, formatBytes, pluralize, readingProgress } from '@/lib/format';
 import { bookFileExists } from '@/lib/library-files';
 import { useLibrary } from '@/lib/library-store';
@@ -85,8 +92,11 @@ export default function LibraryScreen() {
   const [sortMode, setSortMode] = useState<SortMode>('recentAdded');
   const [sortReady, setSortReady] = useState(false);
   const [selectedBook, setSelectedBook] = useState<Book | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const unsavedCount = useMemo(() => books.filter((book) => !book.isSaved).length, [books]);
   const previousUnsavedCount = useRef<number | null>(null);
+  const appVersion = useMemo(() => getCurrentVersion(), []);
 
   useEffect(() => {
     let active = true;
@@ -110,6 +120,21 @@ export default function LibraryScreen() {
     if (!sortReady) return;
     AsyncStorage.setItem(SORT_STORAGE_KEY, sortMode).catch(() => undefined);
   }, [sortMode, sortReady]);
+
+  useEffect(() => {
+    if (!ready) return;
+
+    let active = true;
+    void checkForAppUpdate()
+      .then((update) => {
+        if (active) setAvailableUpdate(update);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [ready]);
 
   // Opening a PDF from another app should surface it in Recientes as soon as the
   // user comes back, without stealing the tab the user chose manually.
@@ -229,11 +254,53 @@ export default function LibraryScreen() {
     }
   };
 
+  const openUpdate = async (update: AppUpdateInfo) => {
+    const target = update.apkUrl ?? update.releaseUrl;
+    try {
+      await Linking.openURL(target);
+    } catch {
+      Alert.alert('No se pudo abrir la actualización', 'Inténtalo de nuevo más tarde.');
+    }
+  };
+
+  const handleManualUpdateCheck = async () => {
+    if (checkingUpdate) return;
+
+    setCheckingUpdate(true);
+    try {
+      const update = await checkForAppUpdate({ force: true });
+      if (!update) {
+        Alert.alert('Sin actualizaciones', 'Ya tienes la versión más reciente de ReadThePDF.');
+        return;
+      }
+
+      setAvailableUpdate(update);
+      Alert.alert(
+        'Actualización disponible',
+        `Hay una nueva versión (${update.latestVersion}). Tu biblioteca y progreso se conservan al instalarla.`,
+        [
+          { text: 'Más tarde', style: 'cancel' },
+          { text: 'Actualizar', onPress: () => void openUpdate(update) },
+        ]
+      );
+    } catch {
+      Alert.alert('No se pudo comprobar', 'Revisa tu conexión e inténtalo de nuevo.');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   const showAbout = () => {
     Alert.alert(
       'ReadThePDF',
-      'Un lector de PDF sin distracciones. Tus documentos se guardan únicamente en tu dispositivo y no se suben a ningún servidor.\n\nVersión 1.0.0',
-      [{ text: 'Entendido' }]
+      `Un lector de PDF sin distracciones. Tus documentos se guardan únicamente en tu dispositivo y no se suben a ningún servidor.\n\nVersión ${appVersion}`,
+      [
+        { text: 'Cerrar', style: 'cancel' },
+        {
+          text: checkingUpdate ? 'Buscando…' : 'Buscar actualización',
+          onPress: () => void handleManualUpdateCheck(),
+        },
+      ]
     );
   };
 
@@ -337,6 +404,43 @@ export default function LibraryScreen() {
               'documentos'
             )}, ${formatBytes(totalSize)}`}
       </AppText>
+
+      {availableUpdate && !query.trim() && (
+        <View style={[styles.updateBanner, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+          <View style={styles.updateBannerBody}>
+            <AppText variant="label" themeColor="accent">
+              Actualización disponible
+            </AppText>
+            <AppText variant="subtitle" style={styles.updateBannerTitle}>
+              ReadThePDF v{availableUpdate.latestVersion}
+            </AppText>
+            <AppText variant="caption" themeColor="textSecondary">
+              Instala la nueva versión desde GitHub. Tu biblioteca y progreso se conservan.
+            </AppText>
+          </View>
+          <View style={styles.updateBannerActions}>
+            <PressableScale
+              accessibilityRole="button"
+              accessibilityLabel="Actualizar ReadThePDF"
+              onPress={() => void openUpdate(availableUpdate)}
+              scaleTo={0.98}
+              style={[styles.updatePrimary, { backgroundColor: theme.accent }]}>
+              <AppText variant="bodyStrong" themeColor="onAccent">Actualizar</AppText>
+            </PressableScale>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Recordar más tarde"
+              hitSlop={8}
+              onPress={() => {
+                void dismissAppUpdate(availableUpdate.latestVersion);
+                setAvailableUpdate(null);
+              }}
+              style={({ pressed }) => [styles.updateSecondary, pressed && styles.pressed]}>
+              <AppText variant="caption" themeColor="textSecondary">Más tarde</AppText>
+            </Pressable>
+          </View>
+        </View>
+      )}
 
       {books.length > 0 && (
         <View style={[styles.searchRow, { borderBottomColor: theme.borderStrong }]}>
@@ -720,6 +824,38 @@ const styles = StyleSheet.create({
   continueProgress: {
     marginTop: 6,
     maxWidth: 180,
+  },
+  updateBanner: {
+    marginTop: Spacing.xl,
+    padding: Spacing.lg,
+    borderRadius: Radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.md,
+  },
+  updateBannerBody: {
+    gap: 4,
+  },
+  updateBannerTitle: {
+    fontSize: 18,
+    lineHeight: 23,
+  },
+  updateBannerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.md,
+  },
+  updatePrimary: {
+    minHeight: 40,
+    paddingHorizontal: Spacing.lg,
+    borderRadius: Radius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  updateSecondary: {
+    minHeight: 40,
+    paddingHorizontal: Spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   sortRow: {
     gap: Spacing.sm,

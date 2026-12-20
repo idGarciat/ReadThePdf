@@ -2,7 +2,7 @@
   "expo": {
     "name": "ReadThePDF",
     "slug": "readthepdf",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "readthepdf",
@@ -52,7 +52,13 @@
       "./plugins/with-cmake-version",
       "expo-status-bar",
       "expo-sharing",
-      "./plugins/with-share-queries"
+      "./plugins/with-share-queries",
+      [
+        "react-native-pdf-jsi",
+        {
+          "ocr": false
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

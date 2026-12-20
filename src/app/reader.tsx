@@ -5,7 +5,7 @@ import { useKeepAwake } from 'expo-keep-awake';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -18,7 +18,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import Pdf, { type PdfRef } from 'react-native-pdf';
+import {
+  PdfView,
+  type PdfHighlight,
+  type PdfLoadProgress,
+  type PdfViewRef,
+  type SearchResult,
+} from 'react-native-pdf-jsi';
 import Animated, {
   ReduceMotion,
   useAnimatedStyle,
@@ -30,12 +36,18 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppText } from '@/components/app-text';
 import { IconButton } from '@/components/icon-button';
 import { PressableScale } from '@/components/pressable-scale';
+import { ReaderSearch } from '@/components/reader-search';
 import { ReaderTabsTray } from '@/components/reader-tabs-tray';
 import { Duration, Ease } from '@/constants/motion';
 import { FontFamily, Radius, ReaderColors, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { bookFileExists, fileForBook } from '@/lib/library-files';
 import { useLibrary } from '@/lib/library-store';
+import {
+  hasEmbeddedText,
+  searchDocumentText,
+  toHighlights,
+} from '@/lib/pdf-text-search';
 import type { Book, Bookmark } from '@/types/library';
 
 const READER_BACKGROUND = ReaderColors.background;
@@ -177,11 +189,19 @@ function PdfReader({ book }: { book: Book }) {
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [bookmarkLabel, setBookmarkLabel] = useState('');
   const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
+  const [loadedPath, setLoadedPath] = useState<string | null>(null);
+  const [hasTextLayer, setHasTextLayer] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [highlights, setHighlights] = useState<PdfHighlight[]>([]);
 
-  const pdfRef = useRef<PdfRef>(null);
+  const pdfRef = useRef<PdfViewRef>(null);
   // Keep the URI this reader mounted with. Saving copies the file to Guardados,
   // but the copy that is already open stays available until the reader closes.
-  const [source] = useState(() => ({ uri: fileForBook(book).uri, cache: false }));
+  const [source] = useState(() => ({ uri: fileForBook(book).uri, cache: false as const }));
 
   const chromeOpacity = useSharedValue(1);
   const dimOpacity = useSharedValue(0);
@@ -209,6 +229,89 @@ function PdfReader({ book }: { book: Book }) {
         .filter((tab): tab is Book => Boolean(tab)),
     [books, readerTabs]
   );
+
+  const goToPage = useCallback(
+    (page: number) => {
+      const max = pageCount || book.pageCount || 0;
+      const target = Math.max(1, max > 0 ? Math.min(page, max) : page);
+
+      pdfRef.current?.goToPage(target - 1);
+      setCurrentPage(target);
+      updateProgress(book.id, target, max || undefined);
+    },
+    [book.id, book.pageCount, pageCount, updateProgress]
+  );
+
+  useEffect(() => {
+    let active = true;
+
+    if (!loadedPath || pageCount <= 0) {
+      return () => {
+        active = false;
+      };
+    }
+
+    hasEmbeddedText(loadedPath, pageCount)
+      .then((found) => {
+        if (active) {
+          setHasTextLayer(found);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setHasTextLayer(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [loadedPath, pageCount]);
+
+  useEffect(() => {
+    const query = searchQuery.trim();
+
+    if (!searchOpen || !loadedPath || query.length < 2) {
+      return;
+    }
+
+    let active = true;
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (!active) {
+          return;
+        }
+
+        setSearching(true);
+        setSearchError(null);
+
+        try {
+          const results = await searchDocumentText(loadedPath, query, pageCount);
+          if (!active) {
+            return;
+          }
+          setSearchResults(results);
+          setHighlights(toHighlights(results));
+        } catch {
+          if (active) {
+            setSearchResults([]);
+            setHighlights([]);
+            setSearchError('No se pudo completar la búsqueda.');
+          }
+        } finally {
+          if (active) {
+            setSearching(false);
+          }
+        }
+      })();
+    }, 250);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [loadedPath, pageCount, searchOpen, searchQuery]);
 
   const handleSave = () => {
     if (saving || book.isSaved) {
@@ -311,11 +414,9 @@ function PdfReader({ book }: { book: Book }) {
   };
 
   const goToBookmark = (bookmark: Bookmark) => {
-    pdfRef.current?.setPage(bookmark.page);
-    setCurrentPage(bookmark.page);
+    goToPage(bookmark.page);
     setBookmarksOpen(false);
     setChromeVisible(true);
-    updateProgress(book.id, bookmark.page, pageCount || undefined);
     void Haptics.selectionAsync();
   };
 
@@ -387,27 +488,61 @@ function PdfReader({ book }: { book: Book }) {
       return;
     }
 
-    pdfRef.current?.setPage(target);
-    setCurrentPage(target);
+    goToPage(target);
     setGoToOpen(false);
     setChromeVisible(true);
-    updateProgress(book.id, target, max || undefined);
     void Haptics.selectionAsync();
   };
 
-  const handleLoadComplete = (total: number) => {
-    setPageCount(total);
-    updateProgress(book.id, Math.min(currentPage, total), total);
+  const handleLoad = (event: { pageCount: number; path: string }) => {
+    setPageCount(event.pageCount);
+    setLoadedPath(event.path);
+    setHasTextLayer(false);
+    setHighlights([]);
+    updateProgress(book.id, Math.min(currentPage, event.pageCount || currentPage), event.pageCount);
   };
 
-  const handlePageChanged = (page: number, total: number) => {
+  const handlePageChanged = (event: { page: number; pageCount: number }) => {
+    const page = event.page + 1;
+
     setCurrentPage(page);
-    setPageCount(total);
-    updateProgress(book.id, page, total);
+    setPageCount(event.pageCount);
+    updateProgress(book.id, page, event.pageCount);
+  };
+
+  const openSearch = () => {
+    setSearchQuery('');
+    setSearchResults([]);
+    setHighlights([]);
+    setSearchError(null);
+    setSearchOpen(true);
+    setChromeVisible(true);
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setHighlights([]);
+  };
+
+  const handleSearchQueryChange = (query: string) => {
+    setSearchQuery(query);
+    setSearchResults([]);
+    setHighlights([]);
+    setSearchError(null);
+  };
+
+  const selectSearchResult = (result: SearchResult) => {
+    goToPage(result.page + 1);
+    setSearchOpen(false);
+    setChromeVisible(true);
+    void Haptics.selectionAsync();
   };
 
   const handleRetry = () => {
     setLoadError(null);
+    setLoadedPath(null);
+    setHasTextLayer(false);
+    setHighlights([]);
     setReloadKey((key) => key + 1);
   };
 
@@ -430,33 +565,39 @@ function PdfReader({ book }: { book: Book }) {
 
   return (
     <View style={styles.readerRoot}>
-      <Pdf
+      <PdfView
         key={reloadKey}
         ref={pdfRef}
         source={source}
-        page={initialPage}
+        initialPage={initialPage - 1}
         style={styles.pdf}
-        fitPolicy={0}
+        fitPolicy="width"
         spacing={12}
         enablePaging={false}
         enableAnnotationRendering
         enableDoubleTapZoom
+        maxScale={8}
         showsVerticalScrollIndicator={false}
-        progressContainerStyle={styles.pdfProgress}
-        renderActivityIndicator={(progress) => (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator color={ReaderColors.accent} />
-            <AppText style={styles.loadingText}>
-              {progress > 0
-                ? `Cargando ${Math.round(progress * 100)}%`
-                : 'Abriendo documento…'}
-            </AppText>
-          </View>
-        )}
-        onLoadComplete={handleLoadComplete}
-        onPageChanged={handlePageChanged}
+        highlights={highlights}
+        renderActivityIndicator={(progress: PdfLoadProgress | null) => {
+          const percent =
+            progress && progress.totalBytes && progress.totalBytes > 0
+              ? Math.round((progress.loadedBytes / progress.totalBytes) * 100)
+              : 0;
+
+          return (
+            <View style={styles.loadingBox}>
+              <ActivityIndicator color={ReaderColors.accent} />
+              <AppText style={styles.loadingText}>
+                {percent > 0 ? `Cargando ${percent}%` : 'Abriendo documento…'}
+              </AppText>
+            </View>
+          );
+        }}
+        onLoad={handleLoad}
+        onPageChange={handlePageChanged}
         onError={(error) => setLoadError(error.message || 'No se pudo leer el archivo.')}
-        onPageSingleTap={() => setChromeVisible((visible) => !visible)}
+        onPageTap={() => setChromeVisible((visible) => !visible)}
       />
 
       <Animated.View pointerEvents="none" style={[styles.dimOverlay, dimStyle]} />
@@ -489,6 +630,16 @@ function PdfReader({ book }: { book: Book }) {
               {pageCount > 0 ? `Página ${currentPage} de ${pageCount}` : 'Abriendo documento…'}
             </AppText>
           </View>
+
+          {hasTextLayer && (
+            <IconButton
+              name="search-outline"
+              accessibilityLabel="Buscar texto"
+              onPress={openSearch}
+              color={ReaderColors.text}
+              size={20}
+            />
+          )}
 
           <IconButton
             name="share-outline"
@@ -539,7 +690,7 @@ function PdfReader({ book }: { book: Book }) {
             icon="chevron-back"
             label="Página anterior"
             disabled={currentPage <= 1}
-            onPress={() => pdfRef.current?.setPage(Math.max(1, currentPage - 1))}
+            onPress={() => goToPage(Math.max(1, currentPage - 1))}
           />
 
           <Pressable
@@ -557,11 +708,7 @@ function PdfReader({ book }: { book: Book }) {
             icon="chevron-forward"
             label="Página siguiente"
             disabled={pageCount > 0 && currentPage >= pageCount}
-            onPress={() =>
-              pdfRef.current?.setPage(
-                pageCount > 0 ? Math.min(pageCount, currentPage + 1) : currentPage + 1
-              )
-            }
+            onPress={() => goToPage(currentPage + 1)}
           />
 
           <View style={styles.toolbarDivider} />
@@ -665,6 +812,17 @@ function PdfReader({ book }: { book: Book }) {
         }}
         onClose={() => setGoToOpen(false)}
         onSubmit={submitGoTo}
+      />
+
+      <ReaderSearch
+        visible={searchOpen}
+        query={searchQuery}
+        results={searchResults}
+        searching={searching}
+        error={searchError}
+        onChangeQuery={handleSearchQueryChange}
+        onClose={closeSearch}
+        onSelectResult={selectSearchResult}
       />
     </View>
   );
